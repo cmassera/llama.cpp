@@ -7,6 +7,9 @@
 // tokens scored per block by the tile kernel
 #define LIGHTNING_INDEXER_TILE_TOKENS 8
 
+// threads per block of the few-heads kernel, 8 per key
+#define LIGHTNING_INDEXER_FEW_HEADS_THREADS 256
+
 // heads whose queries the tile kernel stages per pass, MUSA arch 21 caps static shared memory
 // at 28 KB and the queries of four heads do not fit there next to the key tile
 #if defined(GGML_USE_MUSA) && defined(__MUSA_ARCH__) && __MUSA_ARCH__ < 220
@@ -329,6 +332,93 @@ static __global__ void lightning_indexer_kernel_vec(
             const half * m_base = (const half *) ((const char *) M + i_batch*nbm1 + (i_stream%nem3)*nbm3);
             float * dst_base = (float *) ((char *) dst + i_batch*nb1 + i_stream*nb3);
             dst_base[i_kv] = dst_shared[tid] + __half2float(m_base[i_kv]);
+        }
+    }
+}
+
+// few heads, one token: a group of 8 lanes scores one key, each lane holds 16 elements of the key and the queries of every head for these elements in registers, so a key costs 3 shuffles per head and no shared memory
+template <int N_EMBD, int N_HEAD, ggml_type TYPE_K>
+__launch_bounds__(LIGHTNING_INDEXER_FEW_HEADS_THREADS)
+static __global__ void lightning_indexer_kernel_few_heads(
+        const float * Q, const char * K, const int32_t * K_idx, const float * W, const half * M, float * dst,
+        int64_t n_kv,
+        size_t nb1, size_t nb3,
+        size_t nbq1, size_t nbq2, size_t nbq3,
+        size_t nbk2, size_t nbk3,
+        size_t nbw1, size_t nbw3,
+        size_t nbm1, size_t nbm3,
+        int64_t nem3) {
+    constexpr int LANES_PER_KEY  = 8;
+    constexpr int ELEMS          = N_EMBD / LANES_PER_KEY;
+    constexpr int KEYS_PER_BLOCK = LIGHTNING_INDEXER_FEW_HEADS_THREADS / LANES_PER_KEY;
+    static_assert(ELEMS % 4 == 0, "lane slice must be whole float4s");
+
+    const int i_batch  = blockIdx.y;
+    const int i_stream = blockIdx.z;
+    const int sub      = threadIdx.x % LANES_PER_KEY;
+    const int grp      = threadIdx.x / LANES_PER_KEY;
+    const int e0       = sub*ELEMS;
+
+    const char  * q_base = (const char  *) Q + i_batch*nbq2 + i_stream*nbq3;
+    const float * w_base = (const float *) ((const char *) W + i_batch*nbw1 + i_stream*nbw3);
+    const half  * m_base = (const half  *) ((const char *) M + i_batch*nbm1 + (i_stream % nem3)*nbm3);
+    float       * d_base = (float       *) ((char *) dst + i_batch*nb1 + i_stream*nb3);
+
+    float q[N_HEAD][ELEMS];
+    float w[N_HEAD];
+#pragma unroll
+    for (int h = 0; h < N_HEAD; ++h) {
+        const float4 * qh = (const float4 *) (q_base + h*nbq1) + e0/4;
+#pragma unroll
+        for (int j = 0; j < ELEMS/4; ++j) {
+            const float4 v = qh[j];
+            q[h][4*j + 0] = v.x;
+            q[h][4*j + 1] = v.y;
+            q[h][4*j + 2] = v.z;
+            q[h][4*j + 3] = v.w;
+        }
+        w[h] = w_base[h];
+    }
+
+    constexpr dequantize_V_t dequantize_k = get_dequantize_V<TYPE_K, float, 4>();
+
+    // the loop bound is uniform per block, every lane takes part in the shuffles
+    for (int64_t i0 = int64_t(blockIdx.x)*KEYS_PER_BLOCK; i0 < n_kv; i0 += int64_t(gridDim.x)*KEYS_PER_BLOCK) {
+        const int64_t i_kv = i0 + grp;
+        float4 k4[ELEMS/4];
+        if (i_kv < n_kv) {
+            const char * k_row = K + lightning_indexer_k_offs(K_idx, (int) i_kv, i_stream, nbk2, nbk3);
+#pragma unroll
+            for (int j = 0; j < ELEMS/4; ++j) {
+                dequantize_k(k_row, &k4[j], e0 + 4*j);
+            }
+        } else {
+#pragma unroll
+            for (int j = 0; j < ELEMS/4; ++j) {
+                k4[j] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            }
+        }
+
+        float score = 0.0f;
+#pragma unroll
+        for (int h = 0; h < N_HEAD; ++h) {
+            float qk = 0.0f;
+#pragma unroll
+            for (int j = 0; j < ELEMS/4; ++j) {
+                ggml_cuda_mad(qk, q[h][4*j + 0], k4[j].x);
+                ggml_cuda_mad(qk, q[h][4*j + 1], k4[j].y);
+                ggml_cuda_mad(qk, q[h][4*j + 2], k4[j].z);
+                ggml_cuda_mad(qk, q[h][4*j + 3], k4[j].w);
+            }
+#pragma unroll
+            for (int offset = LANES_PER_KEY/2; offset > 0; offset >>= 1) {
+                qk += ggml_cuda_shfl_xor(qk, offset, LANES_PER_KEY);
+            }
+            score += fmaxf(qk, 0.0f)*w[h];
+        }
+
+        if (sub == 0 && i_kv < n_kv) {
+            d_base[i_kv] = score + __half2float(m_base[i_kv]);
         }
     }
 }
@@ -691,6 +781,30 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * 
         LIGHTNING_INDEXER_CASE(lightning_indexer_kernel_tile, 128, 4, k, GGML_TYPE_BF16)
         LIGHTNING_INDEXER_CASE(lightning_indexer_kernel_tile, 128, 4, k, GGML_TYPE_F32)
         GGML_ABORT("fatal error");
+    } else if (n_embd == 128 && n_head == 4 && n_batch == 1 && k->type != GGML_TYPE_F32 && k->type != GGML_TYPE_BF16) {
+        // a single token: 8 lanes per key, the blocks stride over the keys
+        // 16 blocks per SM are twice what fits at once, enough to hide the tail of the key loads
+        constexpr int KEYS_PER_BLOCK = LIGHTNING_INDEXER_FEW_HEADS_THREADS/8;
+        const int64_t n_key_blocks = (n_kv + KEYS_PER_BLOCK - 1) / KEYS_PER_BLOCK;
+        const int     n_sm         = ggml_cuda_info().devices[device].nsm;
+        dim3 block(LIGHTNING_INDEXER_FEW_HEADS_THREADS, 1, 1);
+        dim3 grid((unsigned) std::min<int64_t>(n_key_blocks, int64_t(n_sm)*16), n_batch, n_stream);
+
+#define LIGHTNING_INDEXER_FEW_HEADS_CASE(type_K)                                                \
+        if (k->type == (type_K)) {                                                              \
+            lightning_indexer_kernel_few_heads<128, 4, type_K><<<grid, block, 0, ctx.stream()>>>( \
+                q_d, k_d, k_idx_d, w_d, m_d, dst_d, n_kv, nb1, nb3, nbq1, nbq2, nbq3,           \
+                nbk2, nbk3, nbw1, nbw3, nbm1, nbm3, nem3);                                      \
+        } else
+        LIGHTNING_INDEXER_FEW_HEADS_CASE(GGML_TYPE_F16)
+        LIGHTNING_INDEXER_FEW_HEADS_CASE(GGML_TYPE_Q4_0)
+        LIGHTNING_INDEXER_FEW_HEADS_CASE(GGML_TYPE_Q4_1)
+        LIGHTNING_INDEXER_FEW_HEADS_CASE(GGML_TYPE_Q5_0)
+        LIGHTNING_INDEXER_FEW_HEADS_CASE(GGML_TYPE_Q5_1)
+        LIGHTNING_INDEXER_FEW_HEADS_CASE(GGML_TYPE_Q8_0)
+        LIGHTNING_INDEXER_FEW_HEADS_CASE(GGML_TYPE_F8_E4M3)
+        GGML_ABORT("fatal error");
+#undef LIGHTNING_INDEXER_FEW_HEADS_CASE
     } else if (n_embd == 128 && n_head == 4) {
         // a batch smaller than a token tile, use vector kernel
         constexpr int K_VECS_PER_WARP = 8;

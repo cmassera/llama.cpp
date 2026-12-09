@@ -79,6 +79,30 @@ public:
 
     llama_kv_cache * get_mem_idx() const;   // nullptr when the model carries no indexer
 
+    // Scratch of the k-pool input builders, kept across ubatches so a decode step neither allocates nor clears a cache-sized table.
+    // A per-cell entry is set when it holds the current generation.
+    struct kpool_scratch {
+        std::vector<uint32_t>  rep_gen;  // kpool_build_state: the generation that last marked a pool with that rep
+        uint32_t               rep_cur = 0;
+        std::vector<uint32_t>  is_rep;   // set_input_kpool: the cells that are the rep of some pool
+        uint32_t               is_rep_cur = 0;
+        std::vector<llama_pos> pool_end; // set_input_kpool: last position of each scored pool
+
+        // the pools of a sequence change in other ways than by an append only with a new epoch
+        uint64_t epoch_next = 0;
+
+        // set_input_kpool, one sequence with all pools: the input rows of its pools, extended as the layout appends pools
+        struct {
+            llama_seq_id           seq   = -1;
+            uint64_t               epoch = 0;
+            size_t                 n     = 0;
+            std::vector<int32_t>   pcell;
+            std::vector<int32_t>   pidx;
+            std::vector<llama_pos> pend;
+        } cache;
+    };
+    kpool_scratch & get_kpool_scratch() { return kpool_scr; }
+
     // The model's indexer pool size.
     uint32_t get_kpool() const { return hparams_idx.indexer_kpool; }
 
@@ -110,6 +134,8 @@ public:
     void mem_idx_stale_clear() { mem_idx_stale.fill(POS_CLEAN); }
 
 private:
+    kpool_scratch kpool_scr;
+
     // forget seq_id (all of it if seq_id < 0) in every cache at once, so a failed restore cannot leave the caches out of step
     // seq_id < 0 drops the whole context, as the caches themselves do on a failed restore
     void state_drop(llama_seq_id seq_id);
@@ -194,11 +220,20 @@ public:
     uint32_t get_n_kpool    () const; // Padded pool count, where the last pool is always unused.
     uint32_t get_n_kpool_new() const; // Pools to re-pool this ubatch, padded to a stable bound, never below 1.
     kpool_access get_kpool_access(ggml_context * ctx, int32_t il, int64_t n_embd) const;
+    // The pool rows that set_input_kpool left in pool_cells and pool_idxs, kept by the graph input that owns these tensors.
+    // The tensors must be flagged as outputs, so that the graph never reuses their memory between two calls.
+    struct kpool_rows {
+        llama_seq_id seq   = -1;
+        uint64_t     epoch = 0;
+        size_t       n     = 0;
+    };
+
     // sel_mask (F32 [n_sel, 1, 1, n_tokens], can be null): 0 for the live selection slots, -inf for the dead ones
     // new_pool_pos (I32 [4*n_new]): M-RoPE position of each new pool's first member, for pooled keys rotated at pooling time
+    // rows (can be null): with it, a reused graph gets only the rows of the pools appended since the last call
     void set_input_kpool(ggml_tensor * pool_cells, ggml_tensor * pool_idxs, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
                          ggml_tensor * sel_mask, ggml_tensor * new_pool_idxs, ggml_tensor * new_pool_rep,
-                         const llama_ubatch * ubatch, ggml_tensor * new_pool_pos = nullptr) const;
+                         const llama_ubatch * ubatch, ggml_tensor * new_pool_pos = nullptr, kpool_rows * rows = nullptr) const;
 
 private:
     llama_memory_hybrid_idx * mem = nullptr;

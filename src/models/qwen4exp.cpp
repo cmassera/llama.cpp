@@ -867,12 +867,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     pooled_new = ggml_reshape_2d(ctx0, pooled_new, idx_dim, n_new);
     cb(pooled_new, "indexer_pool_k_new", il);
 
-    // scatter the fresh pooled keys into their rep rows, then gather all n_pool of them by cell:
-    // the older pools come from the rows earlier ubatches wrote
-    ggml_build_forward_expand(gf, kpool_cache.scatter_pooled(pooled_new, inp_kpool->new_pool_rep));
-    ggml_tensor * pooled = kpool_cache.gather_pooled(inp_kpool->pool_cells);
-    pooled = ggml_reshape_3d(ctx0, pooled, idx_dim, 1, n_pool);
-    cb(pooled, "indexer_k", il);
+    // scatter the fresh pooled keys into their rep rows: the older pools come from the rows earlier ubatches wrote
+    ggml_tensor * pooled_rows = kpool_cache.scatter_pooled(pooled_new, inp_kpool->new_pool_rep);
+    ggml_build_forward_expand(gf, pooled_rows);
 
     ggml_tensor * q = build_lora_mm(model.layers[il].index_q_proj, cur);
     q = ggml_reshape_3d(ctx0, q, idx_dim, n_idx_h, n_tokens);
@@ -883,7 +880,17 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     // the reference sums the rectified head scores unweighted, scaled by 1/sqrt(head_dim),
     // which is the lightning indexer with every head weight set to that scale
     ggml_tensor * weights = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_idx_h, n_tokens), 1.0f/sqrtf((float) idx_dim));
-    ggml_tensor * score = ggml_lightning_indexer(ctx0, q, pooled, weights, inp_kpool->pool_mask); // [n_pool, n_tokens]
+
+    // the indexer reads the n_pool pooled keys in place by cell, a device without support for that gathers them first
+    ggml_tensor * k_rows = ggml_view_3d(ctx0, pooled_rows, idx_dim, 1, pooled_rows->ne[1],
+            ggml_row_size(pooled_rows->type, idx_dim), pooled_rows->nb[1], 0);
+    ggml_tensor * score = ggml_lightning_indexer_rows(ctx0, q, k_rows, inp_kpool->pool_cells, weights, inp_kpool->pool_mask); // [n_pool, n_tokens]
+    if (!ggml_backend_dev_supports_op(model.dev_layer(il), score)) {
+        ggml_tensor * pooled = kpool_cache.gather_pooled(inp_kpool->pool_cells);
+        pooled = ggml_reshape_3d(ctx0, pooled, idx_dim, 1, n_pool);
+        cb(pooled, "indexer_k", il);
+        score = ggml_lightning_indexer(ctx0, q, pooled, weights, inp_kpool->pool_mask);
+    }
     cb(score, "indexer_score", il);
 
     const int64_t n_top_pool = std::min<int64_t>(n_pool, hparams.indexer_top_k / kpool);

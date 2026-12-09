@@ -2529,6 +2529,23 @@ extern "C" {
             struct ggml_tensor  * weights,
             struct ggml_tensor  * mask);
 
+    // same, with the keys gathered by idxs from the rows of k, single stream
+    //
+    // q:       [n_embd_idx, n_head_idx, n_batch, 1   ]
+    // k:       [n_embd_idx, 1,          n_rows,  1   ]
+    // idxs:    [n_kv,       1,          1,       1   ] !! i32 !!
+    // weights: [n_head_idx, n_batch,    1,       1   ] !! prescaled !!
+    // mask:    [n_kv,       n_batch,    1,       1   ] !! f16 !!
+    // res:     [n_kv,       n_batch,    1,       1   ]
+    //
+    GGML_API struct ggml_tensor * ggml_lightning_indexer_rows(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * q,
+            struct ggml_tensor  * k,
+            struct ggml_tensor  * idxs,
+            struct ggml_tensor  * weights,
+            struct ggml_tensor  * mask);
+
     // DeepSeek V4 hyper-connections (ref. https://arxiv.org/pdf/2512.24880)
     // In short these operations are replacements for the original residual connection (x = transformer(x) + x)
     // using a richer representation through streams.

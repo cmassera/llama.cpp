@@ -11943,6 +11943,85 @@ struct test_lightning_indexer : public test_case {
     }
 };
 
+// GGML_OP_LIGHTNING_INDEXER, keys gathered by index from strided rows (the pooled keys of a kpool cache)
+struct test_lightning_indexer_rows : public test_case {
+    const int64_t hsk;
+    const int64_t nh;
+    const int64_t kv;    // gathered keys
+    const int64_t nrows; // rows of the cache
+    const int64_t nb;
+    const ggml_type type_K;
+    const bool pooled; // idxs pick the last row of every group of nrows/kv rows, as the kpool reps
+
+    std::string vars() override {
+        return VARS_TO_STR7(hsk, nh, kv, nrows, nb, type_K, pooled);
+    }
+
+    double max_nmse_err() override {
+        return 1e-6;
+    }
+
+    uint64_t op_flops(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return ((2 * hsk + 2) * nh + 1) * kv * nb;
+    }
+
+    // only the kv gathered keys are read, not the whole strided cache
+    size_t op_size(ggml_tensor * t) override {
+        return ggml_nbytes(t->src[0]) + kv*ggml_row_size(type_K, hsk) + ggml_nbytes(t->src[2]) + ggml_nbytes(t->src[3]) +
+            ggml_nbytes(t->src[4]) + ggml_nbytes(t);
+    }
+
+    test_lightning_indexer_rows(int64_t hsk = 128, int64_t nh = 4, int64_t kv = 300, int64_t nrows = 1200, int64_t nb = 1, ggml_type type_K = GGML_TYPE_Q8_0, bool pooled = false)
+        : hsk(hsk), nh(nh), kv(kv), nrows(nrows), nb(nb), type_K(type_K), pooled(pooled) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, hsk, nh, nb, 1);
+        ggml_set_param(q);
+        ggml_set_name(q, "q");
+
+        // each cache row holds other data ahead of the key, as the kpool cache does
+        ggml_tensor * cache = ggml_new_tensor_2d(ctx, type_K, 3*hsk, nrows);
+        ggml_set_name(cache, "cache");
+        ggml_tensor * k = ggml_view_3d(ctx, cache, hsk, 1, nrows, ggml_row_size(type_K, hsk), cache->nb[1], ggml_row_size(type_K, 2*hsk));
+
+        ggml_tensor * idxs = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, kv);
+        ggml_set_name(idxs, "idxs");
+
+        ggml_tensor * w = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, nh, nb, 1, 1);
+        ggml_set_param(w);
+        ggml_set_name(w, "w");
+
+        ggml_tensor * m = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, kv, nb, 1, 1);
+        ggml_set_name(m, "m");
+
+        ggml_tensor * out = ggml_lightning_indexer_rows(ctx, q, k, idxs, w, m);
+        ggml_set_name(out, "out");
+
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        std::random_device rd;
+        std::default_random_engine rng(rd());
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(t->name, "m") == 0) {
+                init_tensor_kq_mask(t);
+            } else if (t->type == GGML_TYPE_I32) {
+                std::vector<int32_t> data(ggml_nelements(t));
+                std::uniform_int_distribution<int32_t> dist(0, (int32_t) nrows - 1);
+                const int64_t group = nrows / kv;
+                for (size_t i = 0; i < data.size(); ++i) {
+                    data[i] = pooled ? (int32_t) (i*group + group - 1) : dist(rng);
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(int32_t));
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
 // GGML_OP_TOP_K_MASK
 struct test_top_k_mask : public test_case {
     const ggml_type type;
@@ -16692,6 +16771,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
 
+    for (int nh : { 4, 16, 32, 64 }) {
+        for (int nb : { 1, 4, 512 }) {
+            for (ggml_type type_K : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0}) {
+                test_cases.emplace_back(new test_lightning_indexer_rows(128, nh, 300, 1200, nb, type_K));
+            }
+        }
+    }
+
     return test_cases;
 }
 #ifdef _MSC_VER
@@ -16701,6 +16788,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 // Test cases for performance evaluation: should be representative of real-world use cases
 static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     std::vector<std::unique_ptr<test_case>> test_cases;
+
+    // qwen4exp decode at 400k: 102400 pooled keys, 4 indexer heads
+    test_cases.emplace_back(new test_lightning_indexer_rows(128, 4, 102400, 409600, 1, GGML_TYPE_Q8_0, true));
+    test_cases.emplace_back(new test_lightning_indexer_rows(128, 4, 102400, 409600, 4, GGML_TYPE_Q8_0, true));
 
     test_cases.emplace_back(new test_timestep_embedding());
     test_cases.emplace_back(new test_timestep_embedding(GGML_TYPE_F32, {32769, 1, 1, 1}, 4096, 10000));
